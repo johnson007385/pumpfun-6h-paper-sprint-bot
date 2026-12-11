@@ -44,7 +44,6 @@ STALL = 600             # slots without a trade -> exit
 PARTIAL_TP = 0.20       # sell half here, let the rest run on the trail
 PARTIAL_FRAC = 0.5
 REENTRY_COOLDOWN = 2000  # slots before the same coin may be bought again
-FLOW_EXIT = 0           # exit when recent sell flow overwhelms buy flow
 BUY_SLIPPAGE_BPS = 600
 SELL_SLIPPAGE_BPS = 1500
 
@@ -217,17 +216,6 @@ def main():
             ret = coin.price / pos["entry_price"] - 1.0
             peak_ret = pos["peak"] / pos["entry_price"] - 1.0
             age = slot - pos["entry_slot"]
-            flow_sell = False
-            if FLOW_EXIT and ret < 0.05:
-                recent_buy = recent_sell = 0.0
-                for t_slot, is_buy, sol, _user in coin.trades:
-                    if t_slot < slot - 100:
-                        continue
-                    if is_buy:
-                        recent_buy += sol
-                    else:
-                        recent_sell += sol
-                flow_sell = recent_sell > 0.5 and recent_sell > 2.0 * recent_buy
             if (ret >= PARTIAL_TP and not pos.get("partial_done")
                     and mint not in pending_sell and pos["tokens"] > 2):
                 order_seq += 1
@@ -241,8 +229,7 @@ def main():
                 pos["partial_done"] = True
                 continue
             sell = (
-                flow_sell
-                or ret >= TAKE_PROFIT
+                ret >= TAKE_PROFIT
                 or (peak_ret >= TRAIL_ARM and coin.price <= pos["peak"] * (1 - TRAIL))
                 or ret <= -STOP_LOSS
                 or age >= MAX_HOLD
