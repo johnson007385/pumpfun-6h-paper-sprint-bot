@@ -21,7 +21,7 @@ MIN_AGE = 30            # slots since CreateEvent
 MAX_AGE = 30000
 MIN_REAL = 2.0          # SOL of real reserves
 MAX_REAL = 55.0
-MOM_WINDOW = 100        # slots for the momentum lookback
+MOM_WINDOW = 250        # slots for the momentum lookback
 MIN_MOM = 0.03
 MAX_MOM = 0.35
 FLOW_WINDOW = 250       # slots for buy/sell flow
@@ -32,15 +32,19 @@ MAX_EXT = 6.0           # price multiple vs first seen price
 MIN_DD_PEAK = -0.20     # not already far below its peak
 
 # --- sizing / exits ------------------------------------------------------
-SIZE_CAP = 0.30         # SOL per order
-SIZE_FRAC = 0.009       # of real reserves (cap is 0.01)
+SIZE_CAP = 0.45         # SOL per order
+SIZE_FRAC = 0.0095      # of real reserves (cap is 0.01)
 MIN_SIZE = 0.02
 TAKE_PROFIT = 0.28
 TRAIL_ARM = 0.12
 TRAIL = 0.09
 STOP_LOSS = 0.14
-MAX_HOLD = 2500         # slots
+MAX_HOLD = 500         # slots
 STALL = 600             # slots without a trade -> exit
+PARTIAL_TP = 0.20       # sell half here, let the rest run on the trail
+PARTIAL_FRAC = 0.5
+REENTRY_COOLDOWN = 2000  # slots before the same coin may be bought again
+FLOW_EXIT = 0           # exit when recent sell flow overwhelms buy flow
 BUY_SLIPPAGE_BPS = 600
 SELL_SLIPPAGE_BPS = 1500
 
@@ -98,7 +102,7 @@ class Coin:
 def main():
     coins = {}
     positions = {}       # mint -> dict(entry_slot, entry_price, peak, tokens)
-    traded = set()
+    traded = {}          # mint -> slot of last exit (re-entry cooldown)
     pending_buy = set()
     pending_sell = set()
     cash = 10.0
@@ -139,6 +143,7 @@ def main():
         for mint in list(positions):
             if mint not in held and mint not in pending_buy:
                 del positions[mint]
+                traded[mint] = slot
                 pending_sell.discard(mint)
                 round_trips += 1
         for mint, pos in held.items():
@@ -152,6 +157,7 @@ def main():
                     "entry_price": entry_price,
                     "peak": coin.price if coin and coin.price else entry_price,
                     "tokens": tokens,
+                    "partial_done": False,
                 }
                 pending_buy.discard(mint)
             else:
@@ -211,8 +217,32 @@ def main():
             ret = coin.price / pos["entry_price"] - 1.0
             peak_ret = pos["peak"] / pos["entry_price"] - 1.0
             age = slot - pos["entry_slot"]
+            flow_sell = False
+            if FLOW_EXIT and ret < 0.05:
+                recent_buy = recent_sell = 0.0
+                for t_slot, is_buy, sol, _user in coin.trades:
+                    if t_slot < slot - 100:
+                        continue
+                    if is_buy:
+                        recent_buy += sol
+                    else:
+                        recent_sell += sol
+                flow_sell = recent_sell > 0.5 and recent_sell > 2.0 * recent_buy
+            if (ret >= PARTIAL_TP and not pos.get("partial_done")
+                    and mint not in pending_sell and pos["tokens"] > 2):
+                order_seq += 1
+                orders.append({
+                    "side": "sell",
+                    "client_id": f"s{order_seq}",
+                    "mint": mint,
+                    "token_amount": str(int(pos["tokens"] * PARTIAL_FRAC)),
+                    "max_slippage_bps": SELL_SLIPPAGE_BPS,
+                })
+                pos["partial_done"] = True
+                continue
             sell = (
-                ret >= TAKE_PROFIT
+                flow_sell
+                or ret >= TAKE_PROFIT
                 or (peak_ret >= TRAIL_ARM and coin.price <= pos["peak"] * (1 - TRAIL))
                 or ret <= -STOP_LOSS
                 or age >= MAX_HOLD
@@ -238,7 +268,9 @@ def main():
             late = elapsed > LATE_SLOT and round_trips + len(positions) < 20
             candidates = []
             for mint in dict.fromkeys(touched):
-                if mint in positions or mint in traded or mint in pending_buy:
+                if mint in positions or mint in pending_buy:
+                    continue
+                if slot - traded.get(mint, -10**9) < REENTRY_COOLDOWN:
                     continue
                 coin = coins.get(mint)
                 if coin is None or not coin.price or coin.complete:
@@ -301,7 +333,7 @@ def main():
                     "max_slippage_bps": BUY_SLIPPAGE_BPS,
                 })
                 pending_buy.add(mint)
-                traded.add(mint)
+                traded[mint] = slot
                 last_entry_slot = slot
                 cash -= size
 
